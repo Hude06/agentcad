@@ -10,3 +10,4 @@ out/
 *.3mf
 *.step
 !examples/**/*.stl
+runs/
