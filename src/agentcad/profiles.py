@@ -34,17 +34,27 @@ class Material:
     min_wall: float  # recommended minimum wall, mm (before nozzle rules)
     # Per-side clearances between two printed (or printed + bought) parts, mm.
     fits: dict[str, float] = field(default_factory=dict)
+    # Rough strength numbers for solid printed material (100% infill or all walls). Real parts vary
+    # a lot with settings: use them for sizing, with a safety factor, not as guarantees.
+    tensile: float = 40.0  # MPa, pulling along the layers
+    layer_factor: float = 0.5  # fraction of `tensile` left when pulling layers apart
+    max_strain: float = 0.02  # allowed bending strain for snap fits that flex a few times
 
 
 _FITS_RIGID = {"press": 0.05, "snug": 0.10, "slip": 0.20, "loose": 0.35}
 
 MATERIALS: dict[str, Material] = {
-    "pla": Material("pla", 1.24, 50, 0.8, dict(_FITS_RIGID)),
-    "petg": Material("petg", 1.27, 45, 0.8, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40}),
-    "abs": Material("abs", 1.04, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40}),
-    "asa": Material("asa", 1.07, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40}),
-    "pa-cf": Material("pa-cf", 1.15, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40}),
-    "tpu": Material("tpu", 1.21, 35, 1.2, {"press": 0.0, "snug": 0.10, "slip": 0.25, "loose": 0.45}),
+    "pla": Material("pla", 1.24, 50, 0.8, dict(_FITS_RIGID), tensile=50, layer_factor=0.6, max_strain=0.015),
+    "petg": Material("petg", 1.27, 45, 0.8, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40},
+                     tensile=40, layer_factor=0.6, max_strain=0.025),
+    "abs": Material("abs", 1.04, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40},
+                    tensile=33, layer_factor=0.5, max_strain=0.025),
+    "asa": Material("asa", 1.07, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40},
+                    tensile=35, layer_factor=0.5, max_strain=0.025),
+    "pa-cf": Material("pa-cf", 1.15, 45, 1.0, {"press": 0.08, "snug": 0.12, "slip": 0.22, "loose": 0.40},
+                      tensile=65, layer_factor=0.45, max_strain=0.012),
+    "tpu": Material("tpu", 1.21, 35, 1.2, {"press": 0.0, "snug": 0.10, "slip": 0.25, "loose": 0.45},
+                    tensile=25, layer_factor=0.8, max_strain=0.3),
 }
 
 

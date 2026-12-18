@@ -85,6 +85,9 @@ ac.part("plate", plate)
 | `gap` | the gap over every facing surface, so a fit that's right on one side and loose on another fails |
 | `contact` | one part rests on another without overlapping |
 | `no_overlap` | parts don't intersect |
+| `swing`, `slide` | a hinge, lid or drawer moves through its full range without hitting anything |
+| `angle` | a flat face is at a given angle |
+| `bending` | rough bending stress at a cross-section, weaker when the layers would peel apart |
 | `keep_out` | no material inside a region (cavity, PCB space, tool access) |
 | `that` | your own check as a Python function |
 
@@ -94,7 +97,7 @@ Every model also gets automatic checks: each part must be one valid solid, print
 
 - **Printer profiles**: Bambu, Prusa, Creality and Voron, with their bed sizes. Material profiles set density, overhang limit, minimum wall and fits.
 - **Fits**: `ac.fit("press" | "snug" | "slip" | "loose")` gives the per-side clearance for the active material.
-- **Hardware library**: metric screws M2–M6 (clearance and tap holes, socket and countersunk heads, nut traps), heat-set inserts with boss sizes, 17 common bearings, magnet pockets, and teardrop holes for horizontal holes that print without support.
+- **Hardware library**: metric screws M2–M6 (clearance and tap holes, socket and countersunk heads, nut traps), heat-set inserts with boss sizes, 17 common bearings, magnet pockets, snap hooks, printed ISO threads (bolts and nuts that mesh), and teardrop holes for horizontal holes that print without support.
 - **Hole compensation**: printed holes come out small, so library holes add the profile's `hole_comp`.
 - **Print orientation**: model parts in their assembled position and pass `print_rot` for how each one sits on the bed. Print checks and exports use the print orientation. Reported locations stay in model coordinates.
 - **Print-in-place**: parts that share a `group=` export as one object in their assembled positions, so hinges and captive pins come out working.

@@ -237,14 +237,9 @@ def _title(m: Model) -> str:
 # ----------------------------------------------------------------------------- sections
 
 def parse_section(spec: str):
-    """'z=12' -> ('z', 12.0)."""
-    try:
-        axis, val = spec.split("=")
-        axis = axis.strip().lower()
-        assert axis in ("x", "y", "z")
-        return axis, float(val)
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"bad section {spec!r}; use x=..., y=... or z=...") from exc
+    from .analysis import parse_section as _ps
+
+    return _ps(spec)
 
 
 def section(m: Model, spec: str, out: str, *, parts: list[str] | None = None, dpi: int = 120) -> dict:

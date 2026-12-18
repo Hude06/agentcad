@@ -12,6 +12,7 @@ keywords = ["cad", "3d-printing", "agents", "llm", "build123d"]
 dependencies = [
     "build123d>=0.14.0",
     "click>=8.5.1",
+    "embreex>=4.4 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or sys_platform == 'darwin'",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "rtree>=1.4.1",

@@ -85,6 +85,14 @@ class PartRecord:
         Rinv, origin = self._inv
         return [round(float(v), 3) for v in Rinv @ (np.asarray(pt, float) - origin)]
 
+    def to_model_many(self, pts):
+        """``to_model`` for an (n, 3) array, unrounded."""
+        import numpy as np
+
+        self.to_model((0.0, 0.0, 0.0))  # builds self._inv
+        Rinv, origin = self._inv
+        return (np.asarray(pts, float) - origin) @ Rinv.T
+
 
 @dataclass
 class Feature:

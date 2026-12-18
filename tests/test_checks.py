@@ -418,3 +418,116 @@ def test_syntax_error_points_at_model_line(tmp_path):
     f.write_text("from build123d import *\nimport agentcad as ac\na = Box(10, 10, 10\nac.part('a', a)\n")
     p = run_cli("check", str(f))
     assert p.returncode == 2 and "bad.py:3" in p.stdout and "a = Box(10, 10, 10" in p.stdout
+
+
+# ---------------------------------------------------------------- motion, angles, strength, snap fits
+
+def _flap():
+    ac.part("base", Box(40, 20, 3, align=(Align.CENTER, Align.MAX, Align.MIN)))
+    ac.part("flap", Pos(0, 0.5, 0) * Box(40, 20, 3, align=(Align.CENTER, Align.MIN, Align.MIN)))
+
+
+def test_swing_free_and_blocked():
+    _flap()
+    require.swing("flap", "base", ((0, 0.25, 3), "x"), (0, 180), step=15)
+    require.swing("flap", "base", ((0, 0.25, 3), "x"), (0, -30), step=10)
+    by = {r["check"]: r for r in results("swing")}
+    assert by["flap swings 0..180 deg past base"]["status"] == "pass"
+    bad = by["flap swings 0..-30 deg past base"]
+    assert bad["status"] == "fail" and "-10 deg" in bad["message"]
+
+
+def test_swing_axis_from_feature():
+    _flap()
+    ac.feature("base.hinge", at=(0, 0.25, 3), axis="x")
+    require.swing("flap", "base", "base.hinge", (0, 90))
+    assert one("swing")["status"] == "pass"
+
+
+def test_slide_stops_at_collision():
+    ac.part("rail", Box(40, 20, 3, align=ON_BED))
+    ac.part("car", Pos(0, 0, 10) * Box(10, 10, 2, align=ON_BED), printed=False)
+    require.slide("car", "rail", (0, 0, -1), 10, step=1)
+    r = one("slide")
+    assert r["status"] == "fail" and "8 mm" in r["message"]
+
+
+def test_angle_of_face():
+    import math
+
+    back = Rot(-25, 0, 0) * Box(20, 4, 60, align=(Align.CENTER, Align.MIN, Align.MIN))
+    ac.part("stand", Box(20, 30, 4, align=(Align.CENTER, Align.MIN, Align.MIN)) + back)
+    t = math.radians(25)
+    require.angle("stand", (0, 30 * math.sin(t), 30 * math.cos(t)), 65)
+    require.angle("stand", (0, 30 * math.sin(t), 30 * math.cos(t)), 60)
+    r1, r2 = results("angle")
+    assert r1["status"] == "pass" and r1["measured"] == pytest.approx(65, abs=0.01)
+    assert r2["status"] == "fail"
+
+
+def test_section_props_match_hand_calc():
+    sp = ac.section_props(Box(30, 6, 60, align=ON_BED), "z=10")
+    assert sp["area_mm2"] == pytest.approx(180)
+    assert sp["S_min_mm3"] == pytest.approx(30 * 6**2 / 6)
+    assert sp["I_max_mm4"] == pytest.approx(6 * 30**3 / 12)
+
+
+def test_bending_knows_layer_direction():
+    ac.printer("bambu-a1-mini", material="pla")
+    leg = Box(30, 6, 60, align=ON_BED)
+    ac.part("upright", leg)                          # section z=1 lies flat on the bed: across layers
+    ac.part("side", Pos(50, 0, 0) * leg, print_rot=(90, 0, 0))  # printed on its side: along layers
+    require.bending("upright", "z=1", force=49, lever=60)   # 5 kg at 60 mm: 16.3 MPa
+    require.bending("side", "z=1", force=49, lever=60)
+    by = {r["check"]: r for r in results("bending")}
+    assert by["upright: bending at z=1"]["status"] == "fail"
+    assert by["upright: bending at z=1"]["measured"] == pytest.approx(16.33, abs=0.01)
+    assert by["side: bending at z=1"]["status"] == "pass"
+
+
+def test_snap_hook_and_strain():
+    h = lib.snap_hook(15, 1.6, 6, 0.8)
+    assert len(h.solids()) == 1
+    bb = h.bounding_box().size
+    assert (bb.X, bb.Y, bb.Z) == pytest.approx((2.4, 6, 15))
+    assert lib.snap_strain(15, 1.6, 0.8) == pytest.approx(1.5 * 1.6 * 0.8 / 225)
+    with pytest.raises(ValueError):
+        lib.snap_hook(1, 1.6, 6, 0.8)
+
+
+# ---------------------------------------------------------------- printed threads
+
+@pytest.mark.parametrize("size", ["M3", "M8", "M30"])
+def test_thread_builds_one_solid(size):
+    for internal in (False, True):
+        t = lib.thread(size, 10, internal=internal)
+        assert len(t.solids()) == 1 and t.is_valid
+
+
+def test_bolt_and_nut_mesh():
+    ac.printer("bambu-a1-mini")
+    bolt = lib.thread("M12", 20) + Cylinder(9, 6, align=(Align.CENTER, Align.CENTER, Align.MAX))
+    h = 8
+    nut = Box(20, 20, h, align=ON_BED)
+    nut -= Pos(0, 0, h) * lib.thread_countersink("M12")
+    nut -= Rot(180, 0, 0) * lib.thread_countersink("M12")
+    nut -= Pos(0, 0, h) * lib.thread("M12", h, internal=True)
+    # nut thread's z=0 ends up at 8 (cutter) + 8 (nut placement) = 16 above the bolt's
+    ac.part("bolt", bolt)
+    ac.part("nut", Pos(0, 0, 8) * Rot(0, 0, lib.thread_turn(16, "M12")) * nut)
+    require.no_overlap("bolt", "nut")
+    require.gap("nut", "bolt", 0.2, 0.5, within=((None, None, 9.5), (None, None, 14.5)))
+    require.max_overhang("bolt")
+    require.max_overhang("nut")
+    require.min_wall("nut", ignore=((-7, -7, None), (7, 7, None)))
+    rs = {r["kind"] + r["check"]: r for r in results()}
+    assert all(r["status"] == "pass" for r in rs.values()), [r for r in rs.values() if r["status"] != "pass"]
+    gap = next(r for r in rs.values() if r["kind"] == "gap")
+    # flank gap = half the total radial clearance: (0.2 + 0.2 + 0.15 / 2) / 2
+    assert gap["measured"][0] == pytest.approx(0.2375, abs=0.01)
+
+
+def test_thread_tooth_is_not_a_thin_wall_but_slow_taper_is():
+    ac.part("rod", lib.thread("M12", 20, chamfer=False))
+    require.min_wall("rod", ignore=[((None, None, None), (None, None, 2)), ((None, None, 18), (None, None, None))])
+    assert one("min_wall")["status"] == "pass"

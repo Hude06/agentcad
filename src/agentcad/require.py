@@ -59,13 +59,30 @@ def _printed(m: Model) -> list[str]:
 
 # ------------------------------------------------------------------ print checks
 
-def min_wall(part: str, mm: float | None = None) -> None:
-    """Thinnest wall of ``part`` must be at least ``mm`` (default: printer profile min wall)."""
+def min_wall(part: str, mm: float | None = None, *, ignore=None) -> None:
+    """Thinnest wall of ``part`` must be at least ``mm`` (default: printer profile min wall).
+
+    Measured between opposite faces within 45 deg of parallel; sharp corners and thread teeth are
+    tips, not walls. ``ignore=[((x0,y0,z0),(x1,y1,z1)), ...]`` (model coords, None = unbounded)
+    skips regions that are thin on purpose: a threaded zone (thread run-outs are thin wedges), a
+    living hinge, a membrane.
+    """
+    boxes = [ignore] if ignore is not None and not isinstance(ignore[0][0], (tuple, list)) else (ignore or [])
 
     def run(m: Model) -> dict:
         limit = mm if mm is not None else m.profile.min_wall
-        w = A.wall_thickness(_mesh(m, part), threshold=limit)
         rec = m.get_part(part)
+        mask = None
+        if boxes:
+            def mask(pts):
+                mp = rec.to_model_many(pts)
+                out = np.zeros(len(pts), bool)
+                for lo, hi in boxes:
+                    lo_ = np.array([-np.inf if v is None else v for v in lo], float)
+                    hi_ = np.array([np.inf if v is None else v for v in hi], float)
+                    out |= np.all((mp >= lo_ - 1e-6) & (mp <= hi_ + 1e-6), axis=1)
+                return out
+        w = A.wall_thickness(_mesh(m, part), threshold=limit, ignore_mask=mask)
         w.at = rec.to_model(w.at)
         for t in w.thin_spots:
             t["at"] = rec.to_model(t["at"])
@@ -450,6 +467,151 @@ def _clip(shape, within):
     region = Pos((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2) * Box(x1 - x0, y1 - y0, z1 - z0)
     out = shape & region
     return out if out is not None and out.volume > 1e-9 else None
+
+
+# ------------------------------------------------------------------ motion
+
+def _axis_spec(m: Model, axis):
+    """(point, direction) from a feature ref with an axis, or ((x,y,z), (dx,dy,dz))."""
+    if isinstance(axis, str):
+        f = m.get_feature(axis)
+        if f.axis is None:
+            raise ValueError(f"feature {axis!r} has no axis; declare it with axis=...")
+        return tuple(f.at), tuple(f.axis)
+    point, direction = axis
+    return tuple(float(v) for v in point), _axis(direction)
+
+
+def _motion(m: Model, a: str, b: str, poses, min_gap: float, what: str, unit: str) -> dict:
+    """Move ``a`` through ``poses`` [(value, moved_shape)] and measure the gap to ``b`` at each."""
+    sb = m.get_part(b).shape
+    track, blocked = [], None
+    for val, moved in poses:
+        d = float(moved.distance_to(sb))
+        v = A.overlap_volume(moved, sb) if d < 1e-6 else 0.0
+        track.append({"at": A.rnd(val, 3), "gap": A.rnd(d, 4), **({"overlap_mm3": A.rnd(v, 4)} if v > 1e-6 else {})})
+        hit = v > 1e-6 or (min_gap > 0 and d < min_gap - 1e-6)
+        if hit and blocked is None:
+            blocked = (val, d, v)
+    smallest = min(track, key=lambda t: t["gap"])
+    exp = f"gap >= {min_gap} for the whole {what}" if min_gap > 0 else f"no collision for the whole {what}"
+    if blocked is None:
+        return _ok(smallest["gap"], exp, smallest_at=smallest["at"])
+    val, d, v = blocked
+    free = [t["at"] for t in track if t["at"] != val and t.get("overlap_mm3", 0) == 0 and t["gap"] >= min_gap - 1e-6]
+    why = f"collides ({v:.3f} mm3 overlap)" if v > 1e-6 else f"gap {d:.3f} < {min_gap}"
+    return _fail(A.rnd(d, 4), exp, f"{a} {why} with {b} at {val:g}{unit}; free at: {free[:12]}",
+                 track=track)
+
+
+def swing(part: str, against: str, axis, angles=(0, 90), *, step: float = 5.0, min_gap: float = 0.0) -> None:
+    """``part`` rotates about ``axis`` from ``angles[0]`` to ``angles[1]`` degrees without hitting ``against``.
+
+    ``axis``: a feature ref with an axis (``"lid.hinge"``) or ``((x, y, z), (dx, dy, dz))`` / ``((x,y,z), "x")``.
+    Positive angles turn counter-clockwise looking down the axis direction. Checked every ``step``
+    degrees; ``min_gap`` > 0 also demands that much room at every step. Use for hinges, lids, levers.
+    """
+
+    def run(m: Model) -> dict:
+        from build123d import Axis
+
+        pt, d = _axis_spec(m, axis)
+        ax = Axis(pt, d)
+        sa = m.get_part(part).shape
+        a0, a1 = angles
+        n = int(np.ceil(abs(a1 - a0) / step)) + 1
+        poses = [(float(t), sa.rotate(ax, float(t))) for t in np.linspace(a0, a1, n)]
+        return _motion(m, part, against, poses, min_gap, f"swing {a0}..{a1} deg", " deg")
+
+    _register("swing", f"{part} swings {angles[0]}..{angles[1]} deg past {against}", run)
+
+
+def slide(part: str, against: str, direction, distance: float, *, step: float = 1.0, min_gap: float = 0.0) -> None:
+    """``part`` moves ``distance`` mm along ``direction`` without hitting ``against``: drawers, sliding
+    lids, a PCB sliding into rails, a battery going into its slot."""
+
+    def run(m: Model) -> dict:
+        from build123d import Pos
+
+        dvec = np.array(_axis(direction))
+        sa = m.get_part(part).shape
+        n = int(np.ceil(abs(distance) / step)) + 1
+        poses = [(float(t), Pos(*(dvec * t)) * sa) for t in np.linspace(0, distance, n)]
+        return _motion(m, part, against, poses, min_gap, f"slide 0..{distance} mm", " mm")
+
+    _register("slide", f"{part} slides {distance} mm past {against}", run)
+
+
+# ------------------------------------------------------------------ angles & strength
+
+def angle(part: str, at, deg: float, *, tol: float = 0.5, ref: str = "horizontal") -> None:
+    """The flat face of ``part`` nearest the point ``at`` is ``deg`` ± ``tol`` from ``ref``
+    ("horizontal" or "vertical"), in model coordinates. E.g. a phone stand back at 65 deg."""
+
+    def run(m: Model) -> dict:
+        from build123d import GeomType, Vertex
+
+        s = m.get_part(part).shape
+        p = Vertex(*at)
+        f = min(s.faces(), key=lambda f: f.distance_to(p))
+        dist = f.distance_to(p)
+        if f.geom_type != GeomType.PLANE:
+            return _fail(None, deg, f"the face nearest {list(at)} is {f.geom_type.name.lower()}, not flat; "
+                         "move 'at' onto the flat face you mean")
+        n = f.normal_at()
+        tilt = float(np.degrees(np.arccos(min(1.0, abs(n.Z)))))  # 0 = horizontal face
+        got = tilt if ref == "horizontal" else 90.0 - tilt
+        extra = {"face_center": A.rnd(A.vec(f.center()), 3), "distance_from_at": A.rnd(dist, 3)}
+        if dist > 1.0:
+            return _fail(A.rnd(got, 3), deg, f"no face within 1 mm of {list(at)} (nearest is {dist:.2f} mm away)",
+                         **extra)
+        if abs(got - deg) <= tol:
+            return _ok(A.rnd(got, 3), f"{deg} ± {tol} from {ref}", **extra)
+        return _fail(A.rnd(got, 3), f"{deg} ± {tol} from {ref}", f"face is {got:.2f} deg from {ref}, "
+                     f"off by {got - deg:+.2f}", **extra)
+
+    _register("angle", f"{part}: face at {tuple(at)} is {deg} deg from {ref}", run)
+
+
+def bending(part: str, at: str, *, moment: float | None = None, force: float | None = None,
+            lever: float | None = None, safety: float = 2.0) -> None:
+    """Rough bending strength at a cross-section. ``at="z=12"`` (model coords) is where it would break.
+
+    Load as ``moment`` (N·mm) or ``force`` (N) × ``lever`` (mm from the section to the load);
+    1 kg ≈ 9.81 N. Stress = M / S_min of the solid section. Allowed = material tensile strength,
+    times ``layer_factor`` when the section lies flat in the print orientation (the layers peel
+    apart), divided by ``safety``. Assumes solid material: thin walls with sparse infill are weaker.
+    """
+    if moment is None:
+        if force is None or lever is None:
+            raise ValueError("bending needs moment=, or force= and lever=")
+        moment = force * lever
+
+    def run(m: Model) -> dict:
+        from . import print_up
+        from .analysis import parse_section
+
+        rec = m.get_part(part)
+        ax, val = parse_section(at)
+        sp = A.section_props(rec.shape, ax, val)
+        if sp is None:
+            return _fail(None, None, f"{at} does not cut {part}")
+        mat = m.profile.mat
+        normal = np.array(AXES[ax])
+        across = abs(float(np.dot(normal, print_up(rec.print_rot)))) > np.cos(np.radians(30))
+        strength = mat.tensile * (mat.layer_factor if across else 1.0)
+        allowed = strength / safety
+        stress = moment / sp["S_min_mm3"]
+        info = {"section": sp, "moment_Nmm": A.rnd(moment, 1), "allowed_MPa": A.rnd(allowed, 2),
+                "across_layers": across}
+        exp = f"<= {allowed:.1f} MPa ({mat.name} {strength:.0f} MPa{' across layers' if across else ''} / {safety})"
+        if stress <= allowed:
+            return _ok(A.rnd(stress, 2), exp, **info)
+        hint = ("thicken it in the bending direction (S grows with thickness squared)"
+                + ("; or print it on its side so layers run along the load" if across else ""))
+        return _fail(A.rnd(stress, 2), exp, f"{stress:.1f} MPa at {at} is over {allowed:.1f}: {hint}", **info)
+
+    _register("bending", f"{part}: bending at {at}", run)
 
 
 # ------------------------------------------------------------------ escape hatch

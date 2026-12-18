@@ -24,7 +24,8 @@ from .registry import Feature, Model, PartRecord, caller_source, current
 
 __version__ = "0.1.0"
 
-__all__ = ["part", "feature", "printer", "profile", "fit", "print_up", "require", "lib", "current", "Model",
+__all__ = ["part", "feature", "printer", "profile", "fit", "print_up", "section_props", "require", "lib",
+           "current", "Model",
            "PRINTERS", "MATERIALS", "__version__"]
 
 
@@ -62,6 +63,16 @@ def print_up(print_rot=None) -> tuple[float, float, float]:
     R = np.array([[c.X - o.X, c.Y - o.Y, c.Z - o.Z] for c in cols]).T
     v = R.T @ np.array([0.0, 0.0, 1.0])  # inverse rotation of +z
     return tuple(float(round(c, 9)) + 0.0 for c in v)
+
+
+def section_props(shape, at: str) -> dict | None:
+    """Area, centroid, second moments and section moduli of the cut ``at="z=12"`` through a shape.
+    Bending stress (MPa) = moment (N·mm) / ``S_min_mm3``."""
+    from .analysis import section_props as _sp
+    from .analysis import parse_section
+
+    ax, val = parse_section(at)
+    return _sp(shape, ax, val)
 
 
 def part(name: str, shape, *, color: str | None = None, printed: bool = True, print_rot=None,

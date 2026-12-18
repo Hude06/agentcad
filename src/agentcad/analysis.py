@@ -146,11 +146,16 @@ class WallResult:
     thin_spots: list[dict]
 
 
-def wall_thickness(mesh: trimesh.Trimesh, threshold: float | None = None, max_samples: int = 60000) -> WallResult:
+def wall_thickness(mesh: trimesh.Trimesh, threshold: float | None = None, max_samples: int = 60000,
+                   ignore_mask=None) -> WallResult:
     """Sample the surface, shoot a ray inward along -normal, measure distance to the opposite side.
 
     Samples are spaced about threshold/2 apart (0.25..1.5 mm) so tapering ribs, lips and knife edges
     get points near their thin end, plus every centroid of small triangles (small features).
+
+    Only opposite faces within 45 deg of parallel count: a wall, a fin, a rib tapering slowly.
+    Where faces meet at a wider angle (a sharp corner, a 60 deg thread tooth) the point is a tip,
+    not a thin wall. ``ignore_mask(points) -> bool array`` drops samples (e.g. a threaded zone).
     """
     spacing = float(np.clip((threshold or 1.0) / 2, 0.25, 1.5))
     n = int(np.clip(mesh.area / spacing**2, 2000, max_samples))
@@ -165,15 +170,17 @@ def wall_thickness(mesh: trimesh.Trimesh, threshold: float | None = None, max_sa
     locs, ray_idx, tri_idx = mesh.ray.intersects_location(origins, dirs, multiple_hits=False)
     if len(ray_idx) == 0:
         return WallResult(float("inf"), [0, 0, 0], float("inf"), 0, [])
-    # Only count the far side when it faces back at us (normals > 120 deg apart): a wall or a tapering
-    # rib. Rays near an ordinary corner hit the neighbouring face at a shallow angle; that is a
-    # corner, not a thin wall.
-    opposite = np.einsum("ij,ij->i", normals[ray_idx], mesh.face_normals[tri_idx]) < -0.5
+    # Only count the far side when it faces back at us (normals > 135 deg apart, faces within 45 deg
+    # of parallel): a wall or a slowly tapering rib. Near a corner or a thread tooth the ray hits a
+    # face at a wide angle; that is a tip, not a thin wall.
+    opposite = np.einsum("ij,ij->i", normals[ray_idx], mesh.face_normals[tri_idx]) < -0.7071
     ray_idx, locs = ray_idx[opposite], locs[opposite]
     dist = np.full(len(origins), np.inf)
     d = np.linalg.norm(locs - origins[ray_idx], axis=1) + eps
     np.minimum.at(dist, ray_idx, d)
     valid = np.isfinite(dist) & (dist > 1e-3)
+    if ignore_mask is not None:
+        valid &= ~ignore_mask(pts)
     if not valid.any():
         return WallResult(float("inf"), [0, 0, 0], float("inf"), 0, [])
     vd = dist[valid]
@@ -201,7 +208,8 @@ def overhangs(mesh: trimesh.Trimesh, max_angle: float, max_bridge: float, bed_to
     Each region steeper than ``max_angle`` is measured against the near-vertical walls that hold it up:
 
     - ``bridge``: held on two opposite sides, span <= ``max_bridge`` (flat ceilings, round pins). OK.
-    - ``small``: sticks out at most ``ledge`` mm from its support (thread flanks, short lips). OK.
+    - ``small``: sticks out at most ``ledge`` mm from its support, or is a strip at most ``ledge`` mm
+      wide (thread flanks, short lips, chamfer run-outs). OK.
     - ``long_bridge``: held on two sides but the span is too long. Problem.
     - ``overhang`` (sloped) / ``ledge`` (flat): held on one side, sticks out more than ``ledge``. Problem.
     - ``unsupported``: nothing holds it up (floating ceiling, hole top without teardrop). Problem.
@@ -229,7 +237,9 @@ def overhangs(mesh: trimesh.Trimesh, max_angle: float, max_bridge: float, bed_to
             max_a = float(angle[comp].max())
             flat = float(np.average(angle[comp], weights=mesh.area_faces[comp])) >= 80
             sup = _support(mesh, comp, max_bridge, max_angle)
-            if sup["reach"] == float("inf"):
+            if sup["width"] <= ledge + 1e-6:
+                kind, ok = "small", True  # a narrow strip: thread flanks, the run-out of a chamfer
+            elif sup["reach"] == float("inf"):
                 kind, ok = "unsupported", False
             elif sup["span"] is not None:
                 kind, ok = ("bridge", True) if sup["span"] <= max_bridge + 1e-6 else ("long_bridge", False)
@@ -243,6 +253,7 @@ def overhangs(mesh: trimesh.Trimesh, max_angle: float, max_bridge: float, bed_to
                 "area_mm2": rnd(area, 2),
                 "max_angle_deg": rnd(max_a, 1),
                 "reach_mm": rnd(sup["reach"], 2) if np.isfinite(sup["reach"]) else None,
+                "width_mm": rnd(sup["width"], 2) if np.isfinite(sup["width"]) else None,
                 "span_mm": rnd(sup["span"], 2) if sup["span"] is not None else None,
                 "z": rnd(tri[:, 2].min(), 2),
                 "center": rnd(sup["worst"], 2),
@@ -272,7 +283,6 @@ def _support(mesh: trimesh.Trimesh, comp, max_bridge: float, max_angle: float) -
     sampled, _ = trimesh.sample.sample_surface(sub, n, seed=2)
     P = np.vstack([sampled, mesh.triangles_center[comp]])
     worst_centroid = P[np.argmin(np.linalg.norm(P - P.mean(axis=0), axis=1))]
-    none = {"reach": float("inf"), "span": None, "worst": worst_centroid}
 
     inside = np.zeros(len(mesh.faces), dtype=bool)
     inside[comp] = True
@@ -280,7 +290,14 @@ def _support(mesh: trimesh.Trimesh, comp, max_bridge: float, max_angle: float) -
     a_in, b_in = inside[adj[:, 0]], inside[adj[:, 1]]
     border = a_in ^ b_in
     if not border.any():
-        return none
+        return {"reach": float("inf"), "span": None, "worst": worst_centroid, "width": float("inf")}
+    # horizontal width of the region: twice the farthest any point is from its outline
+    B = []
+    for p0, p1 in mesh.vertices[mesh.face_adjacency_edges[border]]:
+        k = max(2, int(np.linalg.norm(p1 - p0) / 0.25) + 1)
+        B.append((p0 + np.linspace(0, 1, k)[:, None] * (p1 - p0))[:, :2])
+    width = float(2 * cKDTree(np.vstack(B)).query(P[:, :2])[0].max())
+    none = {"reach": float("inf"), "span": None, "worst": worst_centroid, "width": width}
     outer = np.where(a_in[border], adj[border][:, 1], adj[border][:, 0])
     inner = np.where(a_in[border], adj[border][:, 0], adj[border][:, 1])
     ev = mesh.vertices[mesh.face_adjacency_edges[border]]  # (n, 2, 3)
@@ -290,8 +307,11 @@ def _support(mesh: trimesh.Trimesh, comp, max_bridge: float, max_angle: float) -
     # the wall below must print on its own, and meet the region at a crease: a smooth curve (the
     # top of a round hole) only gets steeper, it is not a wall holding it up
     self_supporting = np.degrees(np.arcsin(np.clip(-on[:, 2], -1, 1))) <= max_angle + 0.5
-    crease = np.einsum("ij,ij->i", on, mesh.face_normals[inner]) < np.cos(np.radians(20))
-    supported = goes_down & self_supporting & crease
+    # facets of a tessellated curve differ by <= ~9 deg (angular deflection 0.15 rad); real creases more
+    crease = np.einsum("ij,ij->i", on, mesh.face_normals[inner]) < np.cos(np.radians(12))
+    # the first layer sits on the bed: edges there are held up whatever is next to them
+    on_bed = edge_z <= mesh.bounds[0][2] + 0.25
+    supported = (goes_down & self_supporting & crease) | on_bed
     if not supported.any():
         return none
     samples = []
@@ -303,7 +323,7 @@ def _support(mesh: trimesh.Trimesh, comp, max_bridge: float, max_angle: float) -
     d, _ = tree.query(P[:, :2])
     i = int(np.argmax(d))
     F, reach = P[i, :2], float(d[i])
-    out = {"reach": reach, "span": None, "worst": P[i]}
+    out = {"reach": reach, "span": None, "worst": P[i], "width": width}
     if reach < 1e-6:
         return out
     _, j = tree.query(F)
@@ -362,6 +382,85 @@ def facing_gaps(ma: trimesh.Trimesh, mb: trimesh.Trimesh, reach: float, within=N
     i, j = int(np.argmin(gv)), int(np.argmax(gv))
     return {"min": float(gv[i]), "min_at": rnd(pv[i], 2), "max": float(gv[j]), "max_at": rnd(pv[j], 2),
             "samples": int(faces.sum())}
+
+
+# ---------------------------------------------------------------- cross-section properties
+
+def parse_section(spec: str):
+    """'z=12' -> ('z', 12.0)."""
+    try:
+        axis, val = spec.split("=")
+        axis = axis.strip().lower()
+        assert axis in ("x", "y", "z")
+        return axis, float(val)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"bad section {spec!r}; use x=..., y=... or z=...") from exc
+
+
+def section_plane(axis: str, value: float):
+    """Plane at ``axis=value`` (model coords) and its in-plane x/y directions."""
+    from build123d import Plane
+
+    normal = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[axis]
+    xdir = {"x": (0, 1, 0), "y": (1, 0, 0), "z": (1, 0, 0)}[axis]
+    origin = tuple(value if a == axis else 0.0 for a in "xyz")
+    return Plane(origin=origin, x_dir=xdir, z_dir=normal)
+
+
+def section_props(shape, axis: str, value: float) -> dict | None:
+    """Area and bending properties of the cut through ``shape`` at ``axis=value``.
+
+    Exact for the triangulated section: area (mm2), centroid, principal second moments I (mm4) and
+    section moduli S = I / c (mm3). ``S_min`` gives the highest bending stress for a moment M (N·mm):
+    sigma = M / S_min (MPa). Returns None if the plane misses the part.
+    """
+    from build123d import section as b_section
+
+    plane = section_plane(axis, value)
+    try:
+        faces = b_section(shape, plane).faces()
+    except Exception:  # noqa: BLE001
+        return None
+    if not faces:
+        return None
+    o = np.array(vec(plane.origin))
+    ex, ey = np.array(vec(plane.x_dir)), np.array(vec(plane.y_dir))
+    tris, pts = [], []
+    for f in faces:
+        verts, idx = f.tessellate(0.01, 0.1)
+        v = np.array([[p.X, p.Y, p.Z] for p in verts]) - o
+        uv = np.c_[v @ ex, v @ ey]
+        pts.append(uv)
+        tris.append(uv[np.array(idx, dtype=int).reshape(-1, 3)])
+    T = np.vstack(tris)  # (n, 3, 2)
+    P = np.vstack(pts)
+    a = 0.5 * np.abs((T[:, 1, 0] - T[:, 0, 0]) * (T[:, 2, 1] - T[:, 0, 1])
+                     - (T[:, 2, 0] - T[:, 0, 0]) * (T[:, 1, 1] - T[:, 0, 1]))
+    A = float(a.sum())
+    if A < 1e-9:
+        return None
+    c = (a[:, None] * T.mean(axis=1)).sum(axis=0) / A
+    X, Y = T[:, :, 0] - c[0], T[:, :, 1] - c[1]
+
+    def second(p, q):  # integral of p*q over each triangle, exact for linear p, q
+        return a / 12 * (np.einsum("ij,ij->i", p, q) + p.sum(axis=1) * q.sum(axis=1))
+
+    Iuu, Ivv, Iuv = float(second(Y, Y).sum()), float(second(X, X).sum()), float(second(X, Y).sum())
+    # principal axes of the section
+    w, vecs = np.linalg.eigh(np.array([[Ivv, -Iuv], [-Iuv, Iuu]]))
+    out = {"axis": axis, "at": value, "area_mm2": rnd(A, 3), "pieces": len(faces),
+           "centroid": rnd(o + c[0] * ex + c[1] * ey, 3)}
+    S = []
+    for k in range(2):
+        # w[k] is I about the axis along vecs[:, k]^perp; stress grows with distance along vecs[:, k]
+        d = vecs[:, k]
+        far = float(np.abs((P - c) @ d).max())
+        I = float(w[k])
+        S.append((I, far, I / far if far > 1e-9 else float("inf")))
+    S.sort(key=lambda t: t[2])
+    out.update({"I_min_mm4": rnd(min(S[0][0], S[1][0]), 3), "I_max_mm4": rnd(max(S[0][0], S[1][0]), 3),
+                "S_min_mm3": rnd(S[0][2], 3), "S_max_mm3": rnd(S[1][2], 3)})
+    return out
 
 
 # ---------------------------------------------------------------- bed contact
